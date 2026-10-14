@@ -16,7 +16,7 @@ class HostAdapter(ABC):
         ...
 
     @abstractmethod
-    def write_config(self, repo: Path, board_dir: Path, project: str) -> str:
+    def write_config(self, repo: Path, board_dir: Path, project: str, mode="legacy") -> str:
         """Write host configuration file and return status string."""
         ...
 

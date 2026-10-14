@@ -43,7 +43,7 @@ mode: primary
 ---
 """
 
-    def write_config(self, repo: Path, board_dir: Path, project: str) -> str:
+    def write_config(self, repo: Path, board_dir: Path, project: str, mode="legacy") -> str:
         repo = Path(os.path.expanduser(str(repo)))
         board_dir = Path(os.path.expanduser(str(board_dir)))
         mcp_block = {
@@ -57,6 +57,8 @@ mode: primary
             },
         }
         oc = repo / "opencode.json"
+        if mode == "harness":
+            mcp_block["environment"]["GB_HARNESS_ROLE"] = "conductor"
         if oc.exists():
             try:
                 config = json.loads(oc.read_text(encoding="utf-8"))

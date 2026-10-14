@@ -54,7 +54,8 @@ def cmd_init(args):
     try:
         result = scaffold.scaffold_project(
             dir_, name=args.name, template=args.template,
-            agents=agents, git=args.git, force=args.force, host=host)
+            agents=agents, git=args.git, force=args.force, host=host,
+            mode=getattr(args, "mode", "legacy"))
     except core.GbError as e:
         raise UsageError(str(e))
     print(f"initialized project '{result['project']}' at {result['repo']}")
@@ -466,6 +467,8 @@ def build_parser():
                    help="comma-separated agent templates to install (default: gb only)")
     p.add_argument("--host", choices=["auto", "opencode", "omp"], default="auto",
                    help="target host AI environment: auto|opencode|omp (default: auto)")
+    p.add_argument("--mode", choices=["legacy", "harness"], default="legacy",
+                   help="legacy task board or delegated harness director (opt-in)")
     p.add_argument("--git", action="store_true", help="git init if not a repo")
     p.add_argument("--force", action="store_true")
     p.set_defaults(fn=cmd_init)
@@ -700,6 +703,8 @@ def build_parser():
     p.add_argument("file", nargs="?")
     p.set_defaults(fn=cmd_export)
 
+    from .cli_harness import add_parser
+    add_parser(sub)
     return parser
 
 

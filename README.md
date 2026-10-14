@@ -1,5 +1,189 @@
 # graphboard
 
+## v0.3：委托执行 harness（可选启用）
+
+v0.3 增加持久化的委托、组件任务、执行实例与验收结果。用户向 gb 委托一段工作；
+gb 在授权范围内拆解、派发、审阅、返工和整合。运行时检查依赖、并发容量、资源、
+文件范围、执行身份与规格版本。提交并不等于验收，流畅推进并不等于结果正确。
+下文原有 `gb_pull` / `gba_approve` 工作流继续作为 legacy 模式兼容。
+
+### 启用与本地演示
+
+```bash
+pip install -e '.[test]'
+gb init /path/to/new-project --mode harness --host omp
+# 或 --host opencode；生成 gb 导演角色及 conductor MCP 配置
+python examples/harness_demo.py --directory /tmp/graphboard-v03-demo
+```
+
+演示实际启动两个独立进程，验证其产出后启动汇合组件，再验收交付。
+演示 host 是确定性程序，用于验证执行闭环，不代表模型能自动作出正确判断。
+不传 `--directory` 时使用临时目录并在结束后删除。请为演示指定新目录。
+
+旧数据库会自动增加 harness 表，原图和节点保持兼容；不会自动重写既有角色或
+AGENTS.md。`init --mode harness` 默认拒绝覆盖 legacy 工作区；不要用 `--force`
+迁移数据，因为原有 force 语义会重新初始化数据库。已有项目可以通过 CLI 使用
+harness，并为专用 gb 会话设置 `GB_HARNESS_ROLE=conductor`，自行合并新的角色规则。
+
+### 执行架构与边界
+
+```text
+用户委托 → gb 判断和规划 → MCP → SQLite harness 引擎
+                                  ↓ 持久化派发意图与资源预留
+                             宿主执行桥 → subagent / 进程
+                                  ↓ 版本化产出与完成事件
+                             gb 审阅 → 依赖放行 → 整合交付
+```
+
+引擎不调用模型，不把判断写死成工作流。gb 决定拆解和审阅策略；引擎落实可机械
+检查的约束。小步骤可以留在一个组件内部，不要求每次工具调用都成为任务节点。
+
+| 对象 | 持久化内容 |
+|---|---|
+| work | 目标、整段工作验收条件、用户授权、预算、规格版本、最终交付 |
+| task | 执行要求、组件验收条件、显式依赖、操作类型、文件范围、资源标签 |
+| attempt | 一次执行的能力凭证 hash、宿主关联、状态、检查点、git 基线 |
+| result | 产出内容快照及 SHA-256、逐项证据、限制、验收结论与理由 |
+| event / decision | 可重放事件和显式确认游标；需要用户决定的问题、选项与答复 |
+
+一个任务最多有一个未停止的执行实例。依赖必须已验收；资源标签为排他预留；
+相同仓库中重叠的已声明写入范围不能并发。取消请求不会释放资源，实际停止确认
+才释放。规格修订保守地使全部旧结果失效，并请求停止旧执行；旧凭证不能继续提交。
+修订使用 `expected_revision` 检查并发版本，可通过 `task_updates` 同时替换指定组件的
+spec 和 acceptance。每次执行保存当时的完整契约，旧结果的审计不会随新 spec 改写。
+
+文件范围检查用于规划、并发预留和产出注册，**不是操作系统沙箱**。实际文件读取、
+写入、shell、网络和工具权限必须由宿主实施。检查和审阅证据仍需要 gb / reviewer
+作出真实判断；进程成功退出和自报证据不会自动成为验收。
+
+### 注入与恢复
+
+`gbh_resume` 返回 `graphboard.harness/v1` 执行包：当前目标、完整组件 spec、验收条件、
+操作与文件授权、输入结果快照、工作目录、认领时 git 基线、结构化检查点和未确认事件。
+必要信息直接提供，其他材料按需读取；不倾倒导演聊天和整个项目历史。
+git 基线包含 HEAD 与脏文件数量，尚不是完整的未提交修改快照。
+
+每个 worker MCP 实例使用宿主注入的 `GB_ATTEMPT_CAPABILITY` 和
+`GB_HARNESS_ROLE=worker`；它只注册 resume、checkpoint、submit、ack 四个工具，
+没有治理工具或任意任务 ID 参数。凭证只在首次 prepare/dispatch 时返回，不进状态
+视图和事件记录；它是敏感能力凭证，应传给宿主环境而非公共日志。
+
+checkpoint 与系统状态说明分开存储，返工时保留。读取事件不会确认消费，收到后
+显式 ack；响应丢失可以重放。导演重启通过 status 和 events 重建工作视图。
+
+`GB_HARNESS_ROLE=conductor` 注册结构化治理工具；默认 `legacy` 保持原工具集。
+conductor 连接是可信控制面，必须由宿主限制访问。引擎不会认证聊天中的“用户批准”，
+也不会替代宿主本来的权限审批。worker 能力隔离适用于 MCP，不阻止有 shell/数据库
+访问权限的进程直接修改数据库。
+
+### MCP 操作
+
+| 工具 | 行为 |
+|---|---|
+| `gba_harness_start` / `plan` | 保存整段授权与组件契约；同内容请求可安全重放 |
+| `gba_harness_dispatch` / `tick` | 派发指定任务 / 当前就绪任务，不自动验收 |
+| `gba_harness_status` / `events` / `ack` | 工作恢复、事件读取与消费确认 |
+| `gba_harness_review` / `finish` | 验收结果；用当前已验收结果支持整段交付 |
+| `gba_harness_stop` / `cancel` | 请求停止一次执行 / 整段工作 |
+| `gba_harness_started` / `stopped` | 原生宿主报告真实启动与停止；不代替实际进程操作 |
+| `gba_harness_revise` | 修订目标、授权与组件 spec，递增版本并使旧结果失效 |
+| `gba_harness_decision` / `resolve` | 提出并记录用户决策；答复本身不扩张授权 |
+| `gbh_resume` / `checkpoint` / `submit` / `ack` | worker 的固定执行上下文与产出协议 |
+
+返回结构化 `ok`、业务数据，或 `code`、`message`、`retryable`。执行与资源预留使用
+SQLite 写事务；提交和审阅分开。start 的 request_id 与 dispatch 的 request_id 幂等；
+相同任务定义的 plan 可重放；重复 submit 必须与首次内容一致。
+
+### CLI 与进程宿主协议
+
+`gb harness <operation> --input request.json` 接收 JSON；省略 input 时从 stdin 读取。
+例如 start 请求（CLI 使用 authorization，MCP 参数名为 policy）：
+
+```json
+{
+  "request_id": "implement-feature-1",
+  "goal": "实现并验证功能",
+  "acceptance": ["功能通过验收"],
+  "authorization": {
+    "actions": ["read", "write", "test"],
+    "allowed_paths": ["src", "tests"],
+    "max_parallel": 2,
+    "max_attempts": 3,
+    "timeout_seconds": 1800
+  }
+}
+```
+
+plan 请求使用 work_id 与 tasks 数组。每个任务包含 name、spec、acceptance，按需
+包含 actions、scope、resources、depends_on（组件名称，可前向引用）。write 任务
+必须声明非空 scope，并且处于整段授权的 allowed_paths 内。
+
+宿主桥是可信的 argv 配置；不是模型通过 MCP 提交的任意命令：
+
+```bash
+gb harness configure-host --input host.json
+# host.json: {"argv": ["/absolute/path/to/python", "/absolute/path/to/your_host_bridge.py"]}
+gb harness tick --input work.json
+# work.json: {"work_id": "work-..."}
+```
+
+也可以通过 `GB_RUNNER_COMMAND='["...", "..."]'` 设置 argv，优先于 board 配置。
+桥接进程从 stdin 读取执行包，从 stdout 返回唯一 JSON 对象，诊断写 stderr：
+
+```json
+{
+  "summary": "完成内容",
+  "artifacts": ["/path/from/packet/workdir/report.md"],
+  "evidence": {"组件验收条件原文": "对应验证依据"},
+  "limitations": ["尚未验证的边界"]
+}
+```
+
+宿主命令在项目目录运行；结果应写到任务包指定的 workdir 或已授权 scope。
+输出限 1 MiB；超时、异常退出、无效 JSON 会产生失败事件并允许预算内重试。
+独立 bridge 进程持续写入结果，MCP/导演会话退出不会删除执行状态。取消会终止
+host 的进程组；host 不得自行脱离该组后遗留无人管理的进程。远端作业需由具体
+host 桥接器负责停止并确认。
+
+原生 subagent 接入使用 native dispatch/CLI prepare，返回 packet 与 worker_mcp
+连接描述（command 数组和 environment）。宿主需按自身格式安装该 worker 连接，
+不要继承项目的 conductor MCP 配置；同时允许任务 workdir 的产出写入，保护 board
+控制文件。随后由宿主 start/stop 回报。
+本版提供进程桥和原生接入协议，**尚未内置 omp/opencode/Codex 的原生 subagent
+连接器或主动唤醒导演的插件**。tick 只推进就绪执行，审阅和后续 tick 由导演或
+外部事件循环调用。没有可用宿主时明确返回 host_unavailable，不假装已经启动。
+
+若派发后 bridge 意外死亡或首次 capability 响应丢失，不会自动再次启动同一个
+attempt，避免重复副作用。确认原执行已停止后使用 stop/stopped，再创建新的
+dispatch request_id。`stopped` 是可信恢复操作，不会替你杀进程。
+
+### 开发验证
+
+```bash
+pip install -e '.[dev]'
+ruff check
+ruff format --check
+mypy
+python -m pytest -q
+python examples/harness_demo.py
+```
+
+静态检查当前覆盖 v0.3 新增 harness 模块、进程桥和示例；原有 legacy 模块尚未
+纳入同一质量门禁。请求与结果边界提供类型契约，SQL 查询、状态转换、文件存储
+和宿主配置分开组织。大文件复制、哈希和 git 调用不持有数据库写锁；提交时重新
+校验执行代次、版本和取消状态。产出先完整写入并 fsync，再发布内容快照并提交
+数据库引用；失败操作可能留下未引用 blob，临时 staging 目录会清理。
+
+宿主配置采用 0600 临时文件和原子替换。schema 使用独立版本标记，未知版本
+明确拒绝而不重写任务数据；打开失败会关闭连接。POSIX 进程桥回收子进程，收到
+SIGTERM 时先停止执行再记录结果；编程错误保留日志和 traceback，不伪装成
+错误的宿主 JSON。SIGKILL 或机器掉电仍需按前述恢复协议确认执行是否停止。
+
+测试包括并行汇合、拒绝错误结果、缺失产出、证据缺失、快照篡改、旧执行写入、
+资源竞争、取消确认、消息重放、规格更新、预算、CLI 与隔离的 worker MCP 工具。
+
+---
+
 多 agent 科研工作流的图上自动机：一个 MCP server + CLI，在 SQLite 中维护任务图
 （节点 + 边），用转移文法裁决节点的派生与生效。控制状态外化到库里，LLM 会话
 保持最小上下文；人是调度器，乐观并发，冲突靠廉价重定位消化。

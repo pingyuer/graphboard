@@ -19,7 +19,7 @@ description: {description}
 ---
 """
 
-    def write_config(self, repo: Path, board_dir: Path, project: str) -> str:
+    def write_config(self, repo: Path, board_dir: Path, project: str, mode="legacy") -> str:
         repo = Path(os.path.expanduser(str(repo)))
         board_dir = Path(os.path.expanduser(str(board_dir)))
         mcp_block = {
@@ -32,6 +32,8 @@ description: {description}
             },
         }
         mcp_file = repo / ".mcp.json"
+        if mode == "harness":
+            mcp_block["env"]["GB_HARNESS_ROLE"] = "conductor"
         if mcp_file.exists():
             try:
                 config = json.loads(mcp_file.read_text(encoding="utf-8"))

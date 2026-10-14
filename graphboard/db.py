@@ -1,6 +1,8 @@
 import sqlite3
 from pathlib import Path
 
+from .harness_schema import initialize as initialize_harness
+
 STATES = ("proposed", "pending", "active", "running", "blocked", "done",
           "rejected", "canceled")
 OPEN_STATES = ("pending", "active", "running", "blocked")
@@ -141,12 +143,18 @@ def connect(db_path) -> sqlite3.Connection:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(SCHEMA)
-    conn.commit()
-    _migrate(conn)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript(SCHEMA)
+        conn.commit()
+        _migrate(conn)
+        initialize_harness(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 

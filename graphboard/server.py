@@ -45,6 +45,8 @@ def _repo():
     return Path(os.path.expanduser(repo))
 
 
+
+
 _cache = {}
 
 
@@ -155,7 +157,22 @@ def _baseline_str():
     return f"{b['hash']} ({dirty})"
 
 
-server = MCPServer(name="graphboard", instructions=INSTRUCTIONS)
+HARNESS_ROLE = os.environ.get("GB_HARNESS_ROLE", "legacy")
+if HARNESS_ROLE not in ("legacy", "conductor", "worker"):
+    raise ValueError("GB_HARNESS_ROLE must be legacy, conductor or worker")
+
+HARNESS_INSTRUCTIONS = """graphboard executes delegated work with durable contracts.
+Conductor: own the delegation through planning, dispatch, review and delivery.
+Routine work within existing user authorization does not require per-task approval.
+Escalate goal/scope changes and key tradeoffs with evidence. A submitted result is
+not accepted: inspect artifacts and evidence before reviewing. Host capabilities
+and completion reports must reflect actual host operations.
+Worker: gbh_resume restores your task contract and current execution state.
+Save recovery information with gbh_checkpoint, submit artifacts and criterion
+evidence with gbh_submit, and acknowledge events only after incorporating them.
+Stop on cancel_requested or a changed revision. Host enforces actual tool access.
+"""
+server = MCPServer(name="graphboard", instructions=(INSTRUCTIONS if HARNESS_ROLE == "legacy" else HARNESS_INSTRUCTIONS))
 
 infra = SimpleNamespace(
     guard=_guard,
@@ -165,12 +182,16 @@ infra = SimpleNamespace(
     repo=_repo,
     grammar_and_contracts=_grammar_and_contracts,
     baseline_str=_baseline_str,
+    conn=_conn,
 )
 
-from . import tools_governance, tools_work  # noqa: E402
+from . import tools_governance, tools_work, tools_harness  # noqa: E402
 
-tools_work.register(server, infra)
-tools_governance.register(server, infra)
+if HARNESS_ROLE == "legacy":
+    tools_work.register(server, infra)
+    tools_governance.register(server, infra)
+else:
+    tools_harness.register(server, infra, HARNESS_ROLE)
 
 
 def main():

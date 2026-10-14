@@ -12,7 +12,7 @@ from .core import GbError
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 
 GITIGNORE_LINES = [".board/*.db", ".board/*.db-wal", ".board/*.db-shm",
-                   ".board/server.log", ".opencode/node_modules/"]
+                   ".board/server.log", ".board/harness/", ".board/harness-host.json", ".opencode/node_modules/"]
 
 GIT_BASH_DENIALS = {
     "git push*": "deny",
@@ -71,14 +71,15 @@ def init_board(board_dir, template="minimal", force=False):
 from .hosts import get_adapter, OpencodeAdapter
 
 
-def install_agents(repo, names, force=False, host="auto"):
+def install_agents(repo, names, force=False, host="auto", mode="legacy"):
     repo = Path(os.path.expanduser(str(repo)))
     adapter = get_adapter(host, repo=repo)
     agents_dir = adapter.agents_dir(repo)
     agents_dir.mkdir(parents=True, exist_ok=True)
     results = []
     for name in names:
-        src = TEMPLATES_DIR / "agents" / f"{name}.md"
+        src = (TEMPLATES_DIR / "harness-gb.md" if mode == "harness" and name == "gb"
+               else TEMPLATES_DIR / "agents" / f"{name}.md")
         if not src.exists():
             raise GbError(f"no agent template named '{name}'; "
                           f"available: {available_agent_templates()}")
@@ -94,9 +95,9 @@ def install_agents(repo, names, force=False, host="auto"):
     return results
 
 
-def write_agents_md(repo):
+def write_agents_md(repo, mode="legacy"):
     repo = Path(os.path.expanduser(str(repo)))
-    tpl = (TEMPLATES_DIR / "AGENTS.md.tpl").read_text(encoding="utf-8")
+    tpl = (TEMPLATES_DIR / ("HARNESS_AGENTS.md.tpl" if mode == "harness" else "AGENTS.md.tpl")).read_text(encoding="utf-8")
     target = repo / "AGENTS.md"
     if target.exists():
         existing = target.read_text(encoding="utf-8")
@@ -133,20 +134,31 @@ def ensure_gitignore(repo, extra_lines=None):
 
 
 def scaffold_project(dir, name=None, template="minimal", agents=("gb",),
-                     git=False, force=False, host="auto"):
+                     git=False, force=False, host="auto", mode="legacy"):
+    if mode not in ("legacy", "harness"):
+        raise GbError("mode must be legacy or harness")
     repo = Path(os.path.expanduser(str(dir))).resolve()
     repo.mkdir(parents=True, exist_ok=True)
+    if mode == "harness" and (repo / ".board" / "graph.db").exists() and not force:
+        old = db.connect(repo / ".board" / "graph.db")
+        try:
+            if db.get_meta(old, "mode", "legacy") != "harness":
+                raise GbError("existing legacy workspace: use a fresh harness workspace; "
+                              "do not overwrite existing roles or reset the board to migrate")
+        finally:
+            old.close()
     project = name or repo.name
     board_dir, board_action = init_board(repo / ".board", template=template,
                                          force=force)
     conn = db.connect(board_dir / "graph.db")
     db.set_meta(conn, "project", project)
+    db.set_meta(conn, "mode", mode)
     conn.close()
 
     adapter = get_adapter(host, repo=repo)
-    agent_results = install_agents(repo, agents, force=force, host=adapter.name)
-    agents_md_action = write_agents_md(repo)
-    config_action = adapter.write_config(repo, board_dir, project)
+    agent_results = install_agents(repo, agents, force=force, host=adapter.name, mode=mode)
+    agents_md_action = write_agents_md(repo, mode=mode)
+    config_action = adapter.write_config(repo, board_dir, project, mode=mode)
     git_action = "skip"
     if (repo / ".git").exists():
         ensure_gitignore(repo, extra_lines=adapter.gitignore_entries())

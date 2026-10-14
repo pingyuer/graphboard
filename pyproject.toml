@@ -1,9 +1,14 @@
 [project]
 name = "graphboard"
-version = "0.2.3"
-description = "Graph-based task automaton for multi-agent research workflows"
+version = "0.3.0"
+description = "Durable delegated-work harness with MCP and task graph compatibility"
+readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["PyYAML>=6", "mcp>=2"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+dev = ["pytest>=8", "ruff>=0.9", "mypy>=1.14"]
 
 [project.scripts]
 gb = "graphboard.cli:main"
@@ -17,3 +22,31 @@ include = ["graphboard*"]
 
 [tool.setuptools.package-data]
 graphboard = ["templates/*", "templates/**/*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+include = [
+    "graphboard/harness*.py", "graphboard/host_config.py", "graphboard/runner.py",
+    "graphboard/cli_harness.py", "graphboard/tools_harness.py",
+    "tests/test_harness*.py", "examples/*.py",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+"examples/harness_demo.py" = ["E402"]
+
+[tool.mypy]
+python_version = "3.10"
+files = [
+    "graphboard/harness.py", "graphboard/harness_types.py", "graphboard/harness_support.py",
+    "graphboard/harness_artifacts.py", "graphboard/harness_schema.py", "graphboard/host_config.py",
+    "graphboard/runner.py", "graphboard/cli_harness.py", "graphboard/tools_harness.py",
+]
+follow_imports = "silent"
+disallow_untyped_defs = true
+check_untyped_defs = true
+disallow_any_generics = true
+warn_unused_ignores = true
