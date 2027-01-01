@@ -1,0 +1,119 @@
+namespace graphboard
+
+fn ev(key: str, text: str) -> EvidenceItem {
+    EvidenceItem { key: key.clone(), text: text.clone() }
+}
+
+fn run_task(mut b: Board, request_id: str, task_id: str, key: str) -> str fails { BoardError } {
+    let d = dispatch(mut b, request_id, task_id, 1000)?
+    started(mut b, d.capability)?
+    let rid = submit(mut b, d.capability, "done", [ev(key, "proof")], [])?
+    confirm_stopped(mut b, d.attempt_id, true)?
+    rid
+}
+
+test "fan_in_gate_and_finish" {
+    let b = new_board()
+    let wid = start_work(mut b, "r1", "ship", ["all_done"], 2, 3)?
+    let ta = plan_task(mut b, wid, "a", "do a", ["a_ok"], [])?
+    let tb = plan_task(mut b, wid, "b", "do b", ["b_ok"], [])?
+    let tc = plan_task(mut b, wid, "c", "integrate", ["c_ok"], ["a", "b"])?
+    // fan-in: c cannot dispatch before a and b are accepted
+    let blocked = try dispatch(mut b, "d-c-early", tc, 1)
+    assert blocked.is_err()
+    let ra = run_task(mut b, "d-a", ta, "a_ok")?
+    review(mut b, ra, true, "good")?
+    let still_blocked = try dispatch(mut b, "d-c-mid", tc, 2)
+    assert still_blocked.is_err()
+    let rb = run_task(mut b, "d-b", tb, "b_ok")?
+    review(mut b, rb, true, "good")?
+    let rc = run_task(mut b, "d-c", tc, "c_ok")?
+    // finish before c is reviewed must fail
+    let early = try finish(mut b, wid, [ev("all_done", rc)])
+    assert early.is_err()
+    review(mut b, rc, true, "integrated")?
+    finish(mut b, wid, [ev("all_done", rc)])?
+    assert b.works[0].state == "completed"
+}
+
+test "evidence_must_exactly_cover_acceptance" {
+    let b = new_board()
+    let wid = start_work(mut b, "r1", "g", ["done"], 1, 3)?
+    let t = plan_task(mut b, wid, "a", "s", ["x", "y"], [])?
+    let d = dispatch(mut b, "d1", t, 7)?
+    started(mut b, d.capability)?
+    let missing = try submit(mut b, d.capability, "s", [ev("x", "1")], [])
+    assert missing.is_err()
+    let extra = try submit(mut b, d.capability, "s", [ev("x", "1"), ev("y", "2"), ev("z", "3")], [])
+    assert extra.is_err()
+    let rid = submit(mut b, d.capability, "s", [ev("y", "2"), ev("x", "1")], [])?
+    assert rid.len() > 0
+}
+
+test "review_gated_on_host_stopped" {
+    let b = new_board()
+    let wid = start_work(mut b, "r1", "g", ["done"], 1, 3)?
+    let t = plan_task(mut b, wid, "a", "s", ["x"], [])?
+    let d = dispatch(mut b, "d1", t, 7)?
+    started(mut b, d.capability)?
+    let rid = submit(mut b, d.capability, "s", [ev("x", "1")], [])?
+    let gated = try review(mut b, rid, true, "looks fine")
+    assert gated.is_err()
+    confirm_stopped(mut b, d.attempt_id, true)?
+    review(mut b, rid, true, "looks fine")?
+    assert b.tasks[0].state == "accepted"
+}
+
+test "reject_rework_inherits_checkpoint" {
+    let b = new_board()
+    let wid = start_work(mut b, "r1", "g", ["done"], 1, 3)?
+    let t = plan_task(mut b, wid, "a", "s", ["x"], [])?
+    let d1 = dispatch(mut b, "d1", t, 7)?
+    started(mut b, d1.capability)?
+    checkpoint(mut b, d1.capability, "{\"step\": 3}")?
+    let rid = submit(mut b, d1.capability, "s", [ev("x", "weak")], [])?
+    confirm_stopped(mut b, d1.attempt_id, true)?
+    review(mut b, rid, false, "not enough")?
+    assert b.tasks[0].state == "pending"
+    let d2 = dispatch(mut b, "d2", t, 8)?
+    let pack = resume(b, d2.capability)?
+    assert pack.checkpoint == "{\"step\": 3}"
+}
+
+test "idempotent_replay" {
+    let b = new_board()
+    let w1 = start_work(mut b, "r1", "g", ["done"], 1, 3)?
+    let w2 = start_work(mut b, "r1", "g", ["done"], 1, 3)?
+    assert w1 == w2
+    assert b.works.len() == 1
+    let conflict = try start_work(mut b, "r1", "other goal", ["done"], 1, 3)
+    assert conflict.is_err()
+    let t = plan_task(mut b, w1, "a", "s", ["x"], [])?
+    let d1 = dispatch(mut b, "d1", t, 7)?
+    let d2 = dispatch(mut b, "d1", t, 9)?
+    assert d1.attempt_id == d2.attempt_id
+    assert d2.replayed
+    assert d2.capability == ""
+    assert b.attempts.len() == 1
+}
+
+test "resume_thin_pack_and_json_roundtrip" {
+    let b = new_board()
+    let wid = start_work(mut b, "r1", "goal text", ["done"], 2, 3)?
+    let ta = plan_task(mut b, wid, "a", "do a", ["a_ok"], [])?
+    let tc = plan_task(mut b, wid, "c", "integrate", ["c_ok"], ["a"])?
+    let ra = run_task(mut b, "d-a", ta, "a_ok")?
+    review(mut b, ra, true, "ok")?
+    let d = dispatch(mut b, "d-c", tc, 5)?
+    checkpoint(mut b, d.capability, "halfway")?
+    // simulate process restart: serialize, reload, resume
+    let text = board_to_json(b)
+    let b2 = board_from_json(text)?
+    let pack = resume(b2, d.capability)?
+    assert pack.contract.goal == "goal text"
+    assert pack.contract.task_name == "c"
+    assert pack.contract.inputs.len() == 1
+    assert pack.checkpoint == "halfway"
+    // capability itself is never stored
+    assert !text.contains(d.capability)
+}
