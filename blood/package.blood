@@ -1,0 +1,5 @@
+Package {
+    name: "graphboard"
+    version: "0.5.0"
+    entry: "graphboard.main"
+}

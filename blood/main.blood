@@ -1,0 +1,243 @@
+namespace graphboard
+
+// CLI for graphboard 0.5 (Blood). One JSON board document, written
+// atomically after every mutating command. Path resolution:
+// --board PATH > $GRAPHBOARD_BOARD > .graphboard/board.json
+
+fn split_csv(s: str) -> Vec<str> {
+    if s == "" { return [] }
+    s.split(",")
+}
+
+fn flag_value(args: Vec<str>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == name { return .Some(args[i + 1].clone()) }
+        i += 1
+    }
+    .None
+}
+
+fn flag_values(args: Vec<str>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == name { out.push(move args[i + 1].clone()) }
+        i += 1
+    }
+    out
+}
+
+fn positional(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i].starts_with("--") {
+            i += 2
+        } else {
+            out.push(move args[i].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+fn evidence_from(args: Vec<str>) -> Vec<EvidenceItem> {
+    let out: Vec<EvidenceItem> = []
+    let raw = flag_values(args, "--evidence")
+    let i: u64 = 0
+    while i < raw.len() {
+        let eq = raw[i].find("=") ?? raw[i].len()
+        let key = raw[i][0..eq].clone()
+        let text = if eq < raw[i].len() { raw[i][eq + 1..raw[i].len()].clone() } else { "" }
+        out.push(move EvidenceItem { key: key, text: text })
+        i += 1
+    }
+    out
+}
+
+fn board_path(args: Vec<str>) -> str needs { std.sys.Env } {
+    if flag_value(args, "--board") is .Some(p) { return p }
+    if std.sys.Env.var("GRAPHBOARD_BOARD") is .Some(p) { return p }
+    ".graphboard/board.json"
+}
+
+fn load_board(path: str) -> Board needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if std.sys.Fs.exists(path)? {
+        let text = std.sys.Fs.read_text(path)?
+        if text.trim() == "" { return new_board() }
+        return board_from_json(text)?
+    }
+    new_board()
+}
+
+fn save_board(path: str, b: Board) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir_opt: Option<str> = try std.path.parent(path)
+    if dir_opt is .Some(dir) {
+        if dir != "" { std.sys.Fs.make_dir_all(dir)? }
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(board_to_json(b)))?
+}
+
+fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+fn usage() -> str {
+    let s = ""
+    s.push("graphboard 0.5 (blood)\n")
+    s.push("usage: graphboard [--board PATH] <command> ...\n")
+    s.push("  init\n")
+    s.push("  start <request_id> <goal> --accept a,b [--parallel N] [--attempts N]\n")
+    s.push("  plan <work_id> <name> <spec> --accept a,b [--depends x,y]\n")
+    s.push("  dispatch <request_id> <task_id>\n")
+    s.push("  started <capability> | checkpoint <capability> <text>\n")
+    s.push("  submit <capability> <summary> --evidence k=text ...\n")
+    s.push("  stopped <attempt_id> [ok|fail]\n")
+    s.push("  review <result_id> accept|reject <rationale>\n")
+    s.push("  resume <capability> | status | finish <work_id> --evidence k=result_id ...\n")
+    s.push("  cancel <work_id> | demo\n")
+    s
+}
+
+fn demo(path: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, BoardError } {
+    let b = new_board()
+    let wid = start_work(mut b, "demo-start", "build graphboard 0.5 in blood", ["shipped"], 2, 3)?
+    let ta = plan_task(mut b, wid, "core", "port harness state machine", ["core_ok"], [])?
+    let tb = plan_task(mut b, wid, "cli", "port cli surface", ["cli_ok"], [])?
+    let tc = plan_task(mut b, wid, "integrate", "fan-in and finish", ["ship_ok"], ["core", "cli"])?
+    out("demo work $wid planned core/cli/integrate\n")?
+    let early = try dispatch(mut b, "demo-c-early", tc, 1)
+    assert early.is_err()
+    out("demo fan-in gate: integrate blocked until core+cli accepted\n")?
+    let da = dispatch(mut b, "demo-a", ta, std.time.wall_ns())?
+    let db = dispatch(mut b, "demo-b", tb, std.time.wall_ns())?
+    out("demo dispatched two parallel attempts ${da.attempt_id} ${db.attempt_id}\n")?
+    started(mut b, da.capability)?
+    checkpoint(mut b, da.capability, "{\"step\": \"state machine ported\"}")?
+    let ra = submit(mut b, da.capability, "core done", [EvidenceItem { key: "core_ok", text: "tests green" }], [])?
+    let gated = try review(mut b, ra, true, "ship it")
+    assert gated.is_err()
+    out("demo review gate: blocked until host confirms stop\n")?
+    confirm_stopped(mut b, da.attempt_id, true)?
+    review(mut b, ra, true, "core accepted")?
+    started(mut b, db.capability)?
+    let rb = submit(mut b, db.capability, "cli done", [EvidenceItem { key: "cli_ok", text: "demo runs" }], [])?
+    confirm_stopped(mut b, db.attempt_id, true)?
+    review(mut b, rb, false, "needs usage text")?
+    out("demo reject: cli back to pending, checkpoint inherited next attempt\n")?
+    let db2 = dispatch(mut b, "demo-b2", tb, std.time.wall_ns())?
+    started(mut b, db2.capability)?
+    let rb2 = submit(mut b, db2.capability, "cli done v2", [EvidenceItem { key: "cli_ok", text: "usage added" }], [])?
+    confirm_stopped(mut b, db2.attempt_id, true)?
+    review(mut b, rb2, true, "cli accepted")?
+    let dc = dispatch(mut b, "demo-c", tc, std.time.wall_ns())?
+    checkpoint(mut b, dc.capability, "integrating")?
+    save_board(path, b)?
+    out("demo board saved to $path; simulating restart\n")?
+    let b2 = load_board(path)?
+    let pack = resume(b2, dc.capability)?
+    assert pack.checkpoint == "integrating"
+    assert pack.contract.inputs.len() == 2
+    out("demo resume after restart: thin pack ok, inputs=${pack.contract.inputs.len()}\n")?
+    let b3 = b2
+    started(mut b3, dc.capability)?
+    let rc = submit(mut b3, dc.capability, "integrated", [EvidenceItem { key: "ship_ok", text: "closed loop" }], [])?
+    confirm_stopped(mut b3, dc.attempt_id, true)?
+    review(mut b3, rc, true, "ship")?
+    finish(mut b3, wid, [EvidenceItem { key: "shipped", text: rc.clone() }])?
+    save_board(path, b3)?
+    out(render_status(b3))?
+    out("demo ok: fan-in, gates, rework, restart-resume and finish all closed\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        run() catch {
+            BoardError.Msg { text } => {
+                std.sys.Stdio.write_out("error: $text\n")?
+                1
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.write_out("error: board file is not valid json\n")?
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.write_out("error: malformed input\n")?
+                1
+            }
+            _ => ?
+        }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, BoardError, std.json.Bad, std.Malformed } {
+    let args = std.os.args()
+    let pos = positional(args)
+    if pos.len() == 0 {
+        out(usage())?
+        return 0
+    }
+    let cmd = pos[0].clone()
+    let path = board_path(args)
+    if cmd == "demo" {
+        demo(path)?
+        return 0
+    }
+    let b = load_board(path)?
+    if cmd == "init" {
+        save_board(path, b)?
+        out("board ready at $path\n")?
+    } else if cmd == "status" {
+        out(render_status(b))?
+    } else if cmd == "start" {
+        let parallel = std.num.parse_u64(flag_value(args, "--parallel") ?? "2") ?? 2
+        let attempts = std.num.parse_u64(flag_value(args, "--attempts") ?? "3") ?? 3
+        let wid = start_work(mut b, pos[1], pos[2], split_csv(flag_value(args, "--accept") ?? ""), parallel, attempts)?
+        save_board(path, b)?
+        out("$wid\n")?
+    } else if cmd == "plan" {
+        let tid = plan_task(mut b, pos[1], pos[2], pos[3], split_csv(flag_value(args, "--accept") ?? ""), split_csv(flag_value(args, "--depends") ?? ""))?
+        save_board(path, b)?
+        out("$tid\n")?
+    } else if cmd == "dispatch" {
+        let d = dispatch(mut b, pos[1], pos[2], std.time.wall_ns())?
+        save_board(path, b)?
+        if d.replayed {
+            out("attempt ${d.attempt_id} (replayed; capability not re-issued)\n")?
+        } else {
+            out("attempt ${d.attempt_id}\ncapability ${d.capability}\n")?
+        }
+    } else if cmd == "started" {
+        out("${started(mut b, pos[1])?}\n")?
+        save_board(path, b)?
+    } else if cmd == "checkpoint" {
+        out("${checkpoint(mut b, pos[1], pos[2])?}\n")?
+        save_board(path, b)?
+    } else if cmd == "submit" {
+        let rid = submit(mut b, pos[1], pos[2], evidence_from(args), [])?
+        save_board(path, b)?
+        out("$rid\n")?
+    } else if cmd == "stopped" {
+        let ok = pos.len() < 3 || pos[2] != "fail"
+        out("${confirm_stopped(mut b, pos[1], ok)?}\n")?
+        save_board(path, b)?
+    } else if cmd == "review" {
+        let accepted = pos[2] == "accept"
+        out("${review(mut b, pos[1], accepted, pos[3])?}\n")?
+        save_board(path, b)?
+    } else if cmd == "resume" {
+        let pack = resume(b, pos[1])?
+        out("attempt ${pack.attempt_id}\ngoal ${pack.contract.goal}\ntask ${pack.contract.task_name}: ${pack.contract.spec}\nacceptance ${std.text.join(pack.contract.acceptance, ",")}\ninputs ${std.text.join(pack.contract.inputs, "; ")}\ncheckpoint ${pack.checkpoint}\n")?
+    } else if cmd == "finish" {
+        out("${finish(mut b, pos[1], evidence_from(args))?}\n")?
+        save_board(path, b)?
+    } else if cmd == "cancel" {
+        out("${cancel_work(mut b, pos[1])?}\n")?
+        save_board(path, b)?
+    } else {
+        out(usage())?
+        return 2
+    }
+    0
+}

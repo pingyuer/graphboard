@@ -1,0 +1,586 @@
+namespace graphboard
+
+// graphboard 0.5 (Blood) core: durable delegated-work harness.
+// Port of the Python v0.3 harness semantics; legacy graph system dropped.
+// State is one JSON document written atomically (see README for the
+// sql.sqlite tradeoff). Submission is not acceptance: review is gated on
+// host_stopped, and a rejected result sends the task back to pending with
+// its checkpoint inherited by the next attempt.
+
+pub enum BoardError {
+    Msg { text: str }
+}
+
+@derive(Copy, std.Json)
+pub struct Policy {
+    pub max_parallel: u64
+    pub max_attempts: u64
+}
+
+@derive(std.Json)
+pub struct Work {
+    pub id: str
+    pub goal: str
+    pub acceptance: Vec<str>
+    pub policy: Policy
+    pub revision: u64
+    pub state: str
+}
+
+@derive(std.Json)
+pub struct Task {
+    pub id: str
+    pub work_id: str
+    pub name: str
+    pub spec: str
+    pub acceptance: Vec<str>
+    pub depends_on: Vec<str>
+    pub state: str
+}
+
+@derive(std.Json)
+pub struct Contract {
+    pub goal: str
+    pub work_acceptance: Vec<str>
+    pub task_name: str
+    pub spec: str
+    pub acceptance: Vec<str>
+    pub inputs: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Attempt {
+    pub id: str
+    pub task_id: str
+    pub state: str
+    pub host_stopped: bool
+    pub token_hash: str
+    pub checkpoint: str
+    pub contract: Contract
+}
+
+@derive(std.Json)
+pub struct EvidenceItem {
+    pub key: str
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct Review {
+    pub verdict: str
+    pub rationale: str
+}
+
+@derive(std.Json)
+pub struct ResultRec {
+    pub id: str
+    pub attempt_id: str
+    pub summary: str
+    pub evidence: Vec<EvidenceItem>
+    pub limitations: Vec<str>
+    pub review: Option<Review>
+}
+
+@derive(std.Json)
+pub struct Event {
+    pub seq: u64
+    pub kind: str
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct RequestRec {
+    pub request_id: str
+    pub kind: str
+    pub ref_id: str
+    pub fingerprint: str
+}
+
+@derive(std.Json)
+pub struct Board {
+    pub seq: u64
+    pub works: Vec<Work>
+    pub tasks: Vec<Task>
+    pub attempts: Vec<Attempt>
+    pub results: Vec<ResultRec>
+    pub events: Vec<Event>
+    pub requests: Vec<RequestRec>
+}
+
+pub struct DispatchOut {
+    pub attempt_id: str
+    pub capability: str
+    pub replayed: bool
+}
+
+pub struct ResumePack {
+    pub attempt_id: str
+    pub contract: Contract
+    pub checkpoint: str
+}
+
+pub fn new_board() -> Board {
+    Board {
+        seq: 0,
+        works: [],
+        tasks: [],
+        attempts: [],
+        results: [],
+        events: [],
+        requests: [],
+    }
+}
+
+fn fail_msg(text: str) -> BoardError {
+    BoardError.Msg { text: text.clone() }
+}
+
+fn next_id(mut b: Board, prefix: str) -> str {
+    b.seq += 1
+    "$prefix-${b.seq}"
+}
+
+fn log_event(mut b: Board, kind: str, detail: str) {
+    b.seq += 1
+    b.events.push(move Event { seq: b.seq, kind: kind.clone(), detail: detail.clone() })
+}
+
+fn find_work(b: Board, work_id: str) -> u64 fails { BoardError } {
+    let i: u64 = 0
+    while i < b.works.len() {
+        if b.works[i].id == work_id { return i }
+        i += 1
+    }
+    fail fail_msg("work not found: $work_id")
+}
+
+fn find_task(b: Board, task_id: str) -> u64 fails { BoardError } {
+    let i: u64 = 0
+    while i < b.tasks.len() {
+        if b.tasks[i].id == task_id { return i }
+        i += 1
+    }
+    fail fail_msg("task not found: $task_id")
+}
+
+fn find_task_by_name(b: Board, work_id: str, name: str) -> u64 fails { BoardError } {
+    let i: u64 = 0
+    while i < b.tasks.len() {
+        if b.tasks[i].work_id == work_id && b.tasks[i].name == name { return i }
+        i += 1
+    }
+    fail fail_msg("task not found: $name")
+}
+
+fn find_attempt(b: Board, attempt_id: str) -> u64 fails { BoardError } {
+    let i: u64 = 0
+    while i < b.attempts.len() {
+        if b.attempts[i].id == attempt_id { return i }
+        i += 1
+    }
+    fail fail_msg("attempt not found: $attempt_id")
+}
+
+fn find_result(b: Board, result_id: str) -> u64 fails { BoardError } {
+    let i: u64 = 0
+    while i < b.results.len() {
+        if b.results[i].id == result_id { return i }
+        i += 1
+    }
+    fail fail_msg("result not found: $result_id")
+}
+
+fn hash_token(token: str) -> str {
+    let h = std.crypto.siphash24(0x6772617068626f61, 0x72642d76352d626c, std.bytes.of_str(token))
+    "$h"
+}
+
+fn attempt_for_capability(b: Board, capability: str) -> u64 fails { BoardError } {
+    let h = hash_token(capability)
+    let i: u64 = 0
+    while i < b.attempts.len() {
+        if b.attempts[i].token_hash == h { return i }
+        i += 1
+    }
+    fail fail_msg("unauthorized capability")
+}
+
+fn request_lookup(b: Board, request_id: str, fingerprint: str) -> Option<str> fails { BoardError } {
+    let i: u64 = 0
+    while i < b.requests.len() {
+        if b.requests[i].request_id == request_id {
+            if b.requests[i].fingerprint != fingerprint {
+                fail fail_msg("idempotency_conflict: $request_id")
+            }
+            return .Some(b.requests[i].ref_id.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn record_request(mut b: Board, request_id: str, kind: str, ref_id: str, fingerprint: str) {
+    b.requests.push(move RequestRec {
+        request_id: request_id.clone(),
+        kind: kind.clone(),
+        ref_id: ref_id.clone(),
+        fingerprint: fingerprint.clone(),
+    })
+}
+
+fn keys_exact(evidence: Vec<EvidenceItem>, acceptance: Vec<str>) -> bool {
+    if evidence.len() != acceptance.len() { return false }
+    let i: u64 = 0
+    while i < acceptance.len() {
+        let found = false
+        let j: u64 = 0
+        while j < evidence.len() {
+            if evidence[j].key == acceptance[i] { found = true }
+            j += 1
+        }
+        if !found { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn start_work(
+    mut b: Board,
+    request_id: str,
+    goal: str,
+    acceptance: Vec<str>,
+    max_parallel: u64,
+    max_attempts: u64,
+) -> str fails { BoardError } {
+    let fingerprint = "start|$goal|${std.text.join(acceptance, ",")}|$max_parallel|$max_attempts"
+    if request_lookup(b, request_id, fingerprint)? is .Some(existing) {
+        return existing
+    }
+    let id = next_id(mut b, "work")
+    b.works.push(move Work {
+        id: id.clone(),
+        goal: goal.clone(),
+        acceptance: acceptance.clone(),
+        policy: Policy { max_parallel: max_parallel, max_attempts: max_attempts },
+        revision: 1,
+        state: "active",
+    })
+    record_request(mut b, request_id, "start", id, fingerprint)
+    log_event(mut b, "work_started", id)
+    id
+}
+
+pub fn plan_task(
+    mut b: Board,
+    work_id: str,
+    name: str,
+    spec: str,
+    acceptance: Vec<str>,
+    depends_on: Vec<str>,
+) -> str fails { BoardError } {
+    let wi = find_work(b, work_id)?
+    if b.works[wi].state != "active" {
+        fail fail_msg("work is not active: $work_id")
+    }
+    let i: u64 = 0
+    while i < b.tasks.len() {
+        if b.tasks[i].work_id == work_id && b.tasks[i].name == name {
+            if b.tasks[i].spec == spec {
+                return b.tasks[i].id.clone()
+            }
+            fail fail_msg("plan conflict: task $name already planned with a different spec")
+        }
+        i += 1
+    }
+    let id = next_id(mut b, "task")
+    b.tasks.push(move Task {
+        id: id.clone(),
+        work_id: work_id.clone(),
+        name: name.clone(),
+        spec: spec.clone(),
+        acceptance: acceptance.clone(),
+        depends_on: depends_on.clone(),
+        state: "pending",
+    })
+    log_event(mut b, "task_planned", "$work_id/$name")
+    id
+}
+
+fn live_attempts(b: Board, work_id: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < b.attempts.len() {
+        let a = b.attempts[i]
+        if !a.host_stopped && (a.state == "queued" || a.state == "running" || a.state == "submitted") {
+            let ti = find_task(b, a.task_id) ?? 0
+            if b.tasks.len() > 0 && b.tasks[ti].work_id == work_id { n += 1 }
+        }
+        i += 1
+    }
+    n
+}
+
+pub fn dispatch(
+    mut b: Board,
+    request_id: str,
+    task_id: str,
+    now_ns: i64,
+) -> DispatchOut fails { BoardError } {
+    let fingerprint = "dispatch|$task_id"
+    if request_lookup(b, request_id, fingerprint)? is .Some(existing) {
+        // Replay never re-issues the capability.
+        return DispatchOut { attempt_id: existing, capability: "", replayed: true }
+    }
+    let ti = find_task(b, task_id)?
+    let work_id = b.tasks[ti].work_id.clone()
+    let wi = find_work(b, work_id)?
+    if b.works[wi].state != "active" {
+        fail fail_msg("work is not active: $work_id")
+    }
+    if b.tasks[ti].state != "pending" {
+        fail fail_msg("task is not pending: ${b.tasks[ti].name} (${b.tasks[ti].state})")
+    }
+    let inputs: Vec<str> = []
+    let d: u64 = 0
+    while d < b.tasks[ti].depends_on.len() {
+        let dep_name = b.tasks[ti].depends_on[d].clone()
+        let di = find_task_by_name(b, work_id, dep_name)?
+        if b.tasks[di].state != "accepted" {
+            fail fail_msg("dependency not accepted: $dep_name (${b.tasks[di].state})")
+        }
+        inputs.push(move "$dep_name accepted")
+        d += 1
+    }
+    let prior: u64 = 0
+    let inherited_checkpoint = ""
+    let i: u64 = 0
+    while i < b.attempts.len() {
+        if b.attempts[i].task_id == task_id {
+            prior += 1
+            inherited_checkpoint = b.attempts[i].checkpoint.clone()
+        }
+        i += 1
+    }
+    if prior >= b.works[wi].policy.max_attempts {
+        fail fail_msg("budget_exhausted: task ${b.tasks[ti].name} used $prior attempts")
+    }
+    if live_attempts(b, work_id) >= b.works[wi].policy.max_parallel {
+        fail fail_msg("parallel capacity reached for $work_id")
+    }
+    let attempt_id = next_id(mut b, "attempt")
+    let capability = "cap-$attempt_id-$now_ns-${b.seq}"
+    let contract = Contract {
+        goal: b.works[wi].goal.clone(),
+        work_acceptance: b.works[wi].acceptance.clone(),
+        task_name: b.tasks[ti].name.clone(),
+        spec: b.tasks[ti].spec.clone(),
+        acceptance: b.tasks[ti].acceptance.clone(),
+        inputs: inputs.clone(),
+    }
+    b.attempts.push(move Attempt {
+        id: attempt_id.clone(),
+        task_id: task_id.clone(),
+        state: "queued",
+        host_stopped: false,
+        token_hash: hash_token(capability),
+        checkpoint: inherited_checkpoint.clone(),
+        contract: contract,
+    })
+    b.tasks[ti].state = "executing"
+    record_request(mut b, request_id, "dispatch", attempt_id, fingerprint)
+    log_event(mut b, "dispatch_requested", attempt_id)
+    DispatchOut { attempt_id: attempt_id, capability: capability, replayed: false }
+}
+
+pub fn started(mut b: Board, capability: str) -> str fails { BoardError } {
+    let ai = attempt_for_capability(b, capability)?
+    if b.attempts[ai].state != "queued" {
+        fail fail_msg("attempt is not queued: ${b.attempts[ai].id} (${b.attempts[ai].state})")
+    }
+    b.attempts[ai].state = "running"
+    log_event(mut b, "execution_started", b.attempts[ai].id.clone())
+    b.attempts[ai].id.clone()
+}
+
+pub fn checkpoint(mut b: Board, capability: str, value: str) -> str fails { BoardError } {
+    let ai = attempt_for_capability(b, capability)?
+    let state = b.attempts[ai].state.clone()
+    if state != "queued" && state != "running" {
+        fail fail_msg("execution_closed: cannot checkpoint a $state attempt")
+    }
+    b.attempts[ai].checkpoint = value.clone()
+    log_event(mut b, "checkpoint_saved", b.attempts[ai].id.clone())
+    b.attempts[ai].id.clone()
+}
+
+pub fn submit(
+    mut b: Board,
+    capability: str,
+    summary: str,
+    evidence: Vec<EvidenceItem>,
+    limitations: Vec<str>,
+) -> str fails { BoardError } {
+    let ai = attempt_for_capability(b, capability)?
+    if b.attempts[ai].state != "running" {
+        fail fail_msg("attempt is not running: ${b.attempts[ai].id} (${b.attempts[ai].state})")
+    }
+    if !keys_exact(evidence, b.attempts[ai].contract.acceptance) {
+        fail fail_msg("evidence must exactly cover task acceptance")
+    }
+    let result_id = next_id(mut b, "result")
+    b.results.push(move ResultRec {
+        id: result_id.clone(),
+        attempt_id: b.attempts[ai].id.clone(),
+        summary: summary.clone(),
+        evidence: evidence.clone(),
+        limitations: limitations.clone(),
+        review: .None,
+    })
+    b.attempts[ai].state = "submitted"
+    let ti = find_task(b, b.attempts[ai].task_id.clone())?
+    b.tasks[ti].state = "submitted"
+    log_event(mut b, "result_submitted", result_id)
+    result_id
+}
+
+pub fn confirm_stopped(mut b: Board, attempt_id: str, successful: bool) -> str fails { BoardError } {
+    let ai = find_attempt(b, attempt_id)?
+    if b.attempts[ai].host_stopped {
+        return attempt_id.clone()
+    }
+    b.attempts[ai].host_stopped = true
+    let state = b.attempts[ai].state.clone()
+    if !successful || (state != "running" && state != "submitted") {
+        b.attempts[ai].state = "failed"
+        let ti = find_task(b, b.attempts[ai].task_id.clone())?
+        if b.tasks[ti].state != "accepted" {
+            b.tasks[ti].state = "pending"
+        }
+        log_event(mut b, "execution_stopped", "$attempt_id failed")
+        return attempt_id.clone()
+    }
+    log_event(mut b, "host_completed", attempt_id)
+    attempt_id.clone()
+}
+
+pub fn review(
+    mut b: Board,
+    result_id: str,
+    accepted: bool,
+    rationale: str,
+) -> str fails { BoardError } {
+    let ri = find_result(b, result_id)?
+    let verdict = if accepted { "accepted" } else { "rejected" }
+    if b.results[ri].review is .Some(existing) {
+        if existing.verdict == verdict {
+            return result_id.clone()
+        }
+        fail fail_msg("review conflict: $result_id already ${existing.verdict}")
+    }
+    let ai = find_attempt(b, b.results[ri].attempt_id.clone())?
+    if b.attempts[ai].state != "submitted" {
+        fail fail_msg("attempt is not submitted: ${b.attempts[ai].id} (${b.attempts[ai].state})")
+    }
+    if !b.attempts[ai].host_stopped {
+        fail fail_msg("host has not confirmed stop; review is gated on confirm_stopped")
+    }
+    b.results[ri].review = .Some(Review { verdict: verdict.clone(), rationale: rationale.clone() })
+    let ti = find_task(b, b.attempts[ai].task_id.clone())?
+    if accepted {
+        b.attempts[ai].state = "accepted"
+        b.tasks[ti].state = "accepted"
+    } else {
+        b.attempts[ai].state = "rejected"
+        b.tasks[ti].state = "pending"
+    }
+    log_event(mut b, "result_reviewed", "$result_id $verdict")
+    result_id.clone()
+}
+
+pub fn resume(b: Board, capability: str) -> ResumePack fails { BoardError } {
+    let ai = attempt_for_capability(b, capability)?
+    ResumePack {
+        attempt_id: b.attempts[ai].id.clone(),
+        contract: b.attempts[ai].contract.clone(),
+        checkpoint: b.attempts[ai].checkpoint.clone(),
+    }
+}
+
+pub fn finish(
+    mut b: Board,
+    work_id: str,
+    evidence: Vec<EvidenceItem>,
+) -> str fails { BoardError } {
+    let wi = find_work(b, work_id)?
+    if b.works[wi].state == "completed" {
+        return work_id.clone()
+    }
+    if b.works[wi].state != "active" {
+        fail fail_msg("work is not active: $work_id")
+    }
+    let i: u64 = 0
+    while i < b.tasks.len() {
+        if b.tasks[i].work_id == work_id && b.tasks[i].state != "accepted" {
+            fail fail_msg("task not accepted: ${b.tasks[i].name} (${b.tasks[i].state})")
+        }
+        i += 1
+    }
+    if !keys_exact(evidence, b.works[wi].acceptance) {
+        fail fail_msg("evidence must exactly cover work acceptance")
+    }
+    let j: u64 = 0
+    while j < evidence.len() {
+        let ri = find_result(b, evidence[j].text.clone())?
+        let ok = if b.results[ri].review is .Some(r) { r.verdict == "accepted" } else { false }
+        if !ok {
+            fail fail_msg("evidence result is not accepted: ${evidence[j].text}")
+        }
+        j += 1
+    }
+    b.works[wi].state = "completed"
+    log_event(mut b, "work_completed", work_id)
+    work_id.clone()
+}
+
+pub fn cancel_work(mut b: Board, work_id: str) -> str fails { BoardError } {
+    let wi = find_work(b, work_id)?
+    if b.works[wi].state == "active" {
+        b.works[wi].state = "canceled"
+        log_event(mut b, "work_canceled", work_id)
+    }
+    work_id.clone()
+}
+
+pub fn render_status(b: Board) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < b.works.len() {
+        out.push("work ${b.works[i].id} [${b.works[i].state}] ${b.works[i].goal}\n")
+        i += 1
+    }
+    let j: u64 = 0
+    while j < b.tasks.len() {
+        out.push("  task ${b.tasks[j].id} ${b.tasks[j].name} [${b.tasks[j].state}] deps=${std.text.join(b.tasks[j].depends_on, ",")}\n")
+        j += 1
+    }
+    let k: u64 = 0
+    while k < b.attempts.len() {
+        out.push("  attempt ${b.attempts[k].id} [${b.attempts[k].state}] host_stopped=${b.attempts[k].host_stopped}\n")
+        k += 1
+    }
+    let m: u64 = 0
+    while m < b.results.len() {
+        let verdict = if b.results[m].review is .Some(r) { r.verdict.clone() } else { "unreviewed" }
+        out.push("  result ${b.results[m].id} [$verdict] ${b.results[m].summary}\n")
+        m += 1
+    }
+    out
+}
+
+pub fn board_to_json(b: Board) -> str {
+    std.json.encode(b)
+}
+
+pub fn board_from_json(text: str) -> Board fails { std.json.Bad } {
+    std.json.decode<Board>(text)?
+}
